@@ -81,6 +81,34 @@ def normalize_nickname(value: str) -> str:
     return value.strip().casefold()
 
 
+def team_player_identity_maps(team: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    by_steam_id = {
+        str(player.get("steam_id")): player
+        for player in team.get("players", [])
+        if player.get("steam_id")
+    }
+    by_nickname = {
+        normalize_nickname(player.get("nickname") or ""): player
+        for player in team.get("players", [])
+        if player.get("nickname")
+    }
+    return by_steam_id, by_nickname
+
+
+def canonical_team_player_for_demo_player(
+    player: dict[str, Any],
+    team_players_by_steam: dict[str, dict[str, Any]],
+    team_players_by_nickname: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    steam_id = player.get("steam_id")
+    if steam_id and str(steam_id) in team_players_by_steam:
+        return team_players_by_steam[str(steam_id)]
+    nickname = player.get("nickname")
+    if nickname:
+        return team_players_by_nickname.get(normalize_nickname(nickname))
+    return None
+
+
 def side_from_team_number(value: Any) -> Optional[str]:
     try:
         team_number = int(value)
@@ -1561,12 +1589,14 @@ def _trend_summary(rows: list[dict[str, Any]], recent_count: int = 5) -> dict[st
 
 def build_team_player_demo_summary(team: dict[str, Any], demos: list[dict[str, Any]]) -> dict[str, Any]:
     player_buckets: dict[str, dict[str, Any]] = {}
+    team_players_by_steam, team_players_by_nickname = team_player_identity_maps(team)
 
     for team_player in team.get("players", []):
         nickname = team_player.get("nickname")
         if not nickname:
             continue
-        player_buckets[nickname] = {
+        key = f"steam:{team_player.get('steam_id')}" if team_player.get("steam_id") else f"name:{normalize_nickname(nickname)}"
+        player_buckets[key] = {
             "nickname": nickname,
             "steam_id": team_player.get("steam_id"),
             "faceit_player_id": team_player.get("faceit_player_id"),
@@ -1578,6 +1608,32 @@ def build_team_player_demo_summary(team: dict[str, Any], demos: list[dict[str, A
             "bomb_plants": 0,
             "bomb_defuses": 0,
         }
+
+    def bucket_for_player(player: dict[str, Any]) -> dict[str, Any]:
+        canonical_player = canonical_team_player_for_demo_player(player, team_players_by_steam, team_players_by_nickname)
+        steam_id = player.get("steam_id") or canonical_player.get("steam_id") if canonical_player else player.get("steam_id")
+        nickname = (
+            canonical_player.get("nickname")
+            if canonical_player and canonical_player.get("nickname")
+            else player.get("nickname")
+        )
+        key = f"steam:{steam_id}" if steam_id else f"name:{normalize_nickname(nickname or 'unknown')}"
+        if key not in player_buckets:
+            player_buckets[key] = {
+                "nickname": nickname or "unknown",
+                "steam_id": steam_id,
+                "faceit_player_id": canonical_player.get("faceit_player_id") if canonical_player else None,
+                "faceit_nickname": canonical_player.get("faceit_nickname") if canonical_player else None,
+                "demos": [],
+                "maps": {},
+                "shots_fired": 0,
+                "grenades_thrown": 0,
+                "bomb_plants": 0,
+                "bomb_defuses": 0,
+            }
+        bucket = player_buckets[key]
+        bucket["steam_id"] = bucket.get("steam_id") or steam_id
+        return bucket
 
     for demo in demos:
         analysis = demo.get("analysis") or {}
@@ -1594,42 +1650,28 @@ def build_team_player_demo_summary(team: dict[str, Any], demos: list[dict[str, A
             nickname = player.get("nickname")
             if not nickname:
                 continue
-            if nickname not in player_buckets:
-                player_buckets[nickname] = {
-                    "nickname": nickname,
-                    "steam_id": player.get("steam_id"),
-                    "faceit_player_id": None,
-                    "faceit_nickname": None,
-                    "demos": [],
-                    "maps": {},
-                    "shots_fired": 0,
-                    "grenades_thrown": 0,
-                    "bomb_plants": 0,
-                    "bomb_defuses": 0,
-                }
-            bucket = player_buckets[nickname]
-            bucket["steam_id"] = bucket.get("steam_id") or player.get("steam_id")
+            bucket = bucket_for_player(player)
             bucket["demos"].append(_player_demo_row(demo, player))
             bucket["maps"][map_name] = bucket["maps"].get(map_name, 0) + 1
 
         for shot in normalized_tables.get("shots", []):
             player = players_by_steam.get(str(shot.get("user_steamid")))
-            if player and player.get("nickname") in player_buckets:
-                player_buckets[player["nickname"]]["shots_fired"] += 1
+            if player:
+                bucket_for_player(player)["shots_fired"] += 1
 
         for grenade in normalized_tables.get("grenades", []):
             player = players_by_steam.get(str(grenade.get("user_steamid")))
-            if player and player.get("nickname") in player_buckets:
-                player_buckets[player["nickname"]]["grenades_thrown"] += 1
+            if player:
+                bucket_for_player(player)["grenades_thrown"] += 1
 
         for bomb_event in normalized_tables.get("bomb", []):
             player = players_by_steam.get(str(bomb_event.get("user_steamid")))
-            if not player or player.get("nickname") not in player_buckets:
+            if not player:
                 continue
             if bomb_event.get("event_type") == "planted":
-                player_buckets[player["nickname"]]["bomb_plants"] += 1
+                bucket_for_player(player)["bomb_plants"] += 1
             elif bomb_event.get("event_type") == "defused":
-                player_buckets[player["nickname"]]["bomb_defuses"] += 1
+                bucket_for_player(player)["bomb_defuses"] += 1
 
     player_summaries = []
     for bucket in player_buckets.values():
@@ -1891,6 +1933,7 @@ def build_team_tactics_demo_summary(
     demos: list[dict[str, Any]],
     trade_window_ticks: int = 320,
 ) -> dict[str, Any]:
+    team_players_by_steam, team_players_by_nickname = team_player_identity_maps(team)
     team_steam_ids = {
         str(player.get("steam_id"))
         for player in team.get("players", [])
@@ -1914,8 +1957,13 @@ def build_team_tactics_demo_summary(
     def player_bucket(nickname: str, steam_id: Optional[str]) -> dict[str, Any]:
         key = steam_id or nickname
         if key not in player_buckets:
+            canonical_player = None
+            if steam_id and str(steam_id) in team_players_by_steam:
+                canonical_player = team_players_by_steam[str(steam_id)]
+            elif nickname:
+                canonical_player = team_players_by_nickname.get(normalize_nickname(nickname))
             player_buckets[key] = {
-                "nickname": nickname,
+                "nickname": (canonical_player.get("nickname") if canonical_player else None) or nickname,
                 "steam_id": steam_id,
                 "opening_kills": 0,
                 "opening_deaths": 0,
@@ -3342,6 +3390,14 @@ async def ingest_uploaded_demo(
                 file_path.unlink()
         except OSError:
             pass
+        if team_id and existing_demo.get("status") == "parsed" and existing_demo.get("extracted"):
+            attached_demo = await attach_existing_demo_to_team(existing_demo, team_id)
+            return {
+                **attached_demo,
+                "duplicate": True,
+                "duplicate_of_demo_id": existing_demo.get("demo_id"),
+                "attached_to_team": True,
+            }
         return {
             **existing_demo,
             "duplicate": True,
@@ -3353,6 +3409,38 @@ async def ingest_uploaded_demo(
         file_name=file_name,
         file_hash=file_hash,
         parser_command=parser_command,
+        team_id=team_id,
+    )
+
+
+async def attach_existing_demo_to_team(existing_demo: dict[str, Any], team_id: str) -> dict[str, Any]:
+    team = await demo_store.get_team(team_id)
+    if team is None:
+        raise HTTPException(status_code=404, detail="Demo team not found.")
+
+    extracted_data = DemoExtractedData.model_validate(existing_demo["extracted"])
+    extracted_data, team_scope = build_team_scoped_extracted_data(extracted_data, team)
+    if not extracted_data.players:
+        raise HTTPException(status_code=422, detail="No requested team players were found in this demo.")
+
+    await demo_store.update_team_player_steam_ids(
+        team_id,
+        [player.model_dump() for player in extracted_data.players],
+        extracted_data.demo_id or existing_demo["demo_id"],
+    )
+
+    extracted = extracted_data.model_dump()
+    analysis = build_demo_analysis(extracted_data)
+    analysis["team_scope"] = team_scope
+    return await demo_store.upsert_demo(
+        demo_id=existing_demo["demo_id"],
+        file_name=existing_demo.get("file_name") or existing_demo["demo_id"],
+        status="parsed",
+        file_path=Path(existing_demo["file_path"]) if existing_demo.get("file_path") else None,
+        file_sha256=existing_demo.get("file_sha256"),
+        extracted=extracted,
+        analysis=analysis,
+        parser_error=None,
         team_id=team_id,
     )
 

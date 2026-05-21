@@ -1,11 +1,14 @@
+import asyncio
 import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
+import app.demo_analyzer as demo_module
 from app.demo_analyzer import (
     DemoExtractedData,
     DemoStore,
     DemoTeamCreate,
+    attach_existing_demo_to_team,
     build_demo_analysis,
     build_demo_validation,
     build_team_dashboard,
@@ -189,6 +192,60 @@ class DemoAnalyzerTests(unittest.TestCase):
             self.assertFalse(demo_file.exists())
             self.assertEqual(store._get_normalized_tables_sync("demo-1")["rounds"], [])
 
+    def test_duplicate_demo_can_be_attached_to_selected_team(self):
+        with TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+            temp_path = Path(temp_dir)
+            demo_file = temp_path / "demo.dem"
+            demo_file.write_bytes(b"demo-bytes")
+            store = DemoStore(temp_path / "demo_analysis.db")
+            original_store = demo_module.demo_store
+            demo_module.demo_store = store
+
+            try:
+                team = store._create_team_sync(
+                    DemoTeamCreate(name="My Stack", nicknames=["Entry", "Support"])
+                )
+                store._upsert_demo_sync(
+                    "demo-1",
+                    "demo.dem",
+                    "parsed",
+                    str(demo_file),
+                    "sha-1",
+                    {
+                        "demo_id": "demo-1",
+                        "map": "de_mirage",
+                        "players": [
+                            {"nickname": "Entry", "steam_id": "1", "kills": 10, "deaths": 8},
+                            {"nickname": "Support", "steam_id": "2", "kills": 8, "deaths": 9},
+                            {"nickname": "Enemy", "steam_id": "9", "kills": 12, "deaths": 7},
+                        ],
+                        "rounds": [],
+                        "normalized_tables": {
+                            "rounds": [{"round": 1, "tick": 100}],
+                            "kills": [],
+                            "damages": [],
+                            "shots": [],
+                            "bomb": [],
+                            "grenades": [],
+                        },
+                    },
+                    {"demo_id": "demo-1"},
+                    None,
+                    None,
+                )
+
+                duplicate = store._get_demo_by_sha256_sync("sha-1")
+                attached = asyncio.run(attach_existing_demo_to_team(duplicate, team["team_id"]))
+
+                self.assertEqual(attached["team_id"], team["team_id"])
+                self.assertEqual(len(attached["analysis"]["players"]), 2)
+                self.assertEqual(store._list_team_demos_sync(team["team_id"])[0]["demo_id"], "demo-1")
+                updated_team = store._get_team_sync(team["team_id"])
+                entry = next(player for player in updated_team["players"] if player["nickname"] == "Entry")
+                self.assertEqual(entry["steam_id"], "1")
+            finally:
+                demo_module.demo_store = original_store
+
     def test_demo_validation_reports_parser_diagnostics_and_missing_players(self):
         demo = {
             "demo_id": "demo-1",
@@ -366,6 +423,88 @@ class DemoAnalyzerTests(unittest.TestCase):
         self.assertEqual(player["maps_played"], 2)
         self.assertEqual(player["best_map"]["map"], "de_anubis")
         self.assertIsNotNone(player["trend"]["delta"]["avg_adr"])
+
+    def test_team_player_demo_summary_merges_renamed_players_by_steam_id(self):
+        team = {
+            "team_id": "team-1",
+            "name": "My Stack",
+            "players": [
+                {"nickname": "Up2Moon", "steam_id": "765", "faceit_player_id": None, "faceit_nickname": None},
+            ],
+        }
+        demos = [
+            {
+                "demo_id": "demo-1",
+                "file_name": "old.dem",
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "extracted": {
+                    "map": "de_anubis",
+                    "normalized_tables": {
+                        "shots": [{"user_steamid": "765"}],
+                        "grenades": [{"user_steamid": "765"}],
+                        "bomb": [{"user_steamid": "765", "event_type": "planted"}],
+                    },
+                },
+                "analysis": {
+                    "map": "de_anubis",
+                    "players": [
+                        {
+                            "nickname": "Up2Moon",
+                            "steam_id": "765",
+                            "kills": 12,
+                            "deaths": 8,
+                            "assists": 3,
+                            "kd": 1.5,
+                            "adr": 111,
+                            "headshot_percent": 44,
+                            "enemies_flashed": 5,
+                        }
+                    ],
+                },
+            },
+            {
+                "demo_id": "demo-2",
+                "file_name": "renamed.dem",
+                "created_at": "2026-01-02T00:00:00+00:00",
+                "extracted": {
+                    "map": "de_anubis",
+                    "normalized_tables": {
+                        "shots": [{"user_steamid": "765"}],
+                        "grenades": [{"user_steamid": "765"}],
+                        "bomb": [{"user_steamid": "765", "event_type": "defused"}],
+                    },
+                },
+                "analysis": {
+                    "map": "de_anubis",
+                    "players": [
+                        {
+                            "nickname": "aBy_=",
+                            "steam_id": "765",
+                            "kills": 14,
+                            "deaths": 10,
+                            "assists": 4,
+                            "kd": 1.4,
+                            "adr": 120,
+                            "headshot_percent": 48,
+                            "enemies_flashed": 7,
+                        }
+                    ],
+                },
+            },
+        ]
+
+        summary = build_team_player_demo_summary(team, demos)
+
+        self.assertEqual(len(summary["players"]), 1)
+        player = summary["players"][0]
+        self.assertEqual(player["nickname"], "Up2Moon")
+        self.assertEqual(player["steam_id"], "765")
+        self.assertEqual(player["demos_played"], 2)
+        self.assertEqual(player["kills"], 26)
+        self.assertEqual(player["shots_fired"], 2)
+        self.assertEqual(player["grenades_thrown"], 2)
+        self.assertEqual(player["bomb_plants"], 1)
+        self.assertEqual(player["bomb_defuses"], 1)
 
     def test_team_map_demo_summary_builds_map_pool_rows(self):
         team = {
