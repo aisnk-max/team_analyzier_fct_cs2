@@ -7,6 +7,8 @@ from app.config import settings
 from app.demo_analyzer import (
     DemoTeamCreate,
     build_team_map_demo_summary,
+    build_demo_validation,
+    build_team_dashboard,
     build_team_demo_summary,
     build_team_objective_demo_summary,
     build_team_player_demo_summary,
@@ -14,6 +16,8 @@ from app.demo_analyzer import (
     build_team_tactics_demo_summary,
     demo_store,
     ingest_uploaded_demo,
+    parse_and_store_demo_file,
+    sha256_file,
 )
 
 
@@ -30,7 +34,7 @@ app.add_middleware(
         "http://localhost:5173",
     ],
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -83,6 +87,24 @@ async def get_team_demo_summary(team_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Team not found.")
     demos = await demo_store.list_team_demos(team_id)
     return build_team_demo_summary(team, demos)
+
+
+@app.get("/teams/{team_id}/dashboard")
+async def get_team_dashboard(
+    team_id: str,
+    trade_window_ticks: int = Query(default=320, ge=1, le=2000),
+    problem_rounds_limit: int = Query(default=12, ge=1, le=50),
+) -> dict:
+    team = await demo_store.get_team(team_id)
+    if team is None:
+        raise HTTPException(status_code=404, detail="Team not found.")
+    demos = await demo_store.list_team_demos(team_id)
+    return build_team_dashboard(
+        team,
+        demos,
+        trade_window_ticks=trade_window_ticks,
+        problem_rounds_limit=problem_rounds_limit,
+    )
 
 
 @app.get("/teams/{team_id}/players/demo-summary")
@@ -177,6 +199,54 @@ async def get_demo(demo_id: str) -> dict:
     if demo is None:
         raise HTTPException(status_code=404, detail="Demo not found.")
     return demo
+
+
+@app.delete("/demos/{demo_id}")
+async def delete_demo(demo_id: str) -> dict:
+    deleted = await demo_store.delete_demo(demo_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Demo not found.")
+    return {"demo_id": demo_id, "deleted": True}
+
+
+@app.post("/demos/{demo_id}/reparse")
+async def reparse_demo(demo_id: str) -> dict:
+    demo = await demo_store.get_demo(demo_id)
+    if demo is None:
+        raise HTTPException(status_code=404, detail="Demo not found.")
+    if not demo.get("file_path"):
+        raise HTTPException(status_code=409, detail="Demo file path is not stored.")
+
+    file_path = demo["file_path"]
+    parser_command = getattr(settings, "demo_parser_command", None)
+    try:
+        file_hash = await sha256_file_async(file_path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=409, detail="Demo file is missing on disk.") from None
+
+    reparsed = await parse_and_store_demo_file(
+        file_path=file_path,
+        file_name=demo.get("file_name") or demo_id,
+        file_hash=file_hash,
+        parser_command=parser_command,
+        team_id=demo.get("team_id"),
+    )
+    return {**reparsed, "reparsed": True}
+
+
+async def sha256_file_async(file_path: str) -> str:
+    import asyncio
+    from pathlib import Path
+
+    return await asyncio.to_thread(sha256_file, Path(file_path))
+
+
+@app.get("/demos/{demo_id}/validation")
+async def get_demo_validation(demo_id: str) -> dict:
+    demo = await demo_store.get_demo(demo_id)
+    if demo is None:
+        raise HTTPException(status_code=404, detail="Demo not found.")
+    return build_demo_validation(demo)
 
 
 @app.get("/demos/{demo_id}/analysis")

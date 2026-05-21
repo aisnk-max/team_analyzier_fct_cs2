@@ -7,6 +7,8 @@ from app.demo_analyzer import (
     DemoStore,
     DemoTeamCreate,
     build_demo_analysis,
+    build_demo_validation,
+    build_team_dashboard,
     build_team_map_demo_summary,
     build_team_demo_summary,
     build_team_objective_demo_summary,
@@ -151,6 +153,85 @@ class DemoAnalyzerTests(unittest.TestCase):
             self.assertEqual(entry["steam_id"], "765")
             self.assertEqual(entry["first_seen_demo_id"], "demo-1")
             self.assertEqual(entry["last_seen_demo_id"], "demo-1")
+
+    def test_demo_store_finds_duplicates_by_sha_and_deletes_demo(self):
+        with TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+            temp_path = Path(temp_dir)
+            demo_file = temp_path / "demo.dem"
+            demo_file.write_bytes(b"demo-bytes")
+            store = DemoStore(temp_path / "demo_analysis.db")
+
+            store._upsert_demo_sync(
+                "demo-1",
+                "demo.dem",
+                "parsed",
+                str(demo_file),
+                "sha-1",
+                {
+                    "demo_id": "demo-1",
+                    "map": "de_mirage",
+                    "players": [],
+                    "rounds": [],
+                    "normalized_tables": {"rounds": [{"round": 1, "tick": 100}]},
+                },
+                {"demo_id": "demo-1"},
+                None,
+                None,
+            )
+
+            duplicate = store._get_demo_by_sha256_sync("sha-1")
+            self.assertEqual(duplicate["demo_id"], "demo-1")
+
+            deleted = store._delete_demo_sync("demo-1")
+            self.assertTrue(deleted)
+            self.assertIsNone(store._get_demo_sync("demo-1"))
+            self.assertFalse(demo_file.exists())
+            self.assertEqual(store._get_normalized_tables_sync("demo-1")["rounds"], [])
+
+    def test_demo_validation_reports_parser_diagnostics_and_missing_players(self):
+        demo = {
+            "demo_id": "demo-1",
+            "status": "parsed",
+            "team_id": "team-1",
+            "map_name": "de_mirage",
+            "extracted": {
+                "map": "de_mirage",
+                "match_id": "match-1",
+                "players": [{"nickname": "Entry"}, {"nickname": "Support"}],
+                "normalized_tables": {
+                    "rounds": [
+                        {"round": 1, "team_side": "T", "side_sample_size": 2},
+                        {"round": 2, "team_result": "unknown", "side_sample_size": 0},
+                    ],
+                    "kills": [{"tick": 100}],
+                    "damages": [],
+                    "shots": [{"tick": 50}],
+                    "bomb": [],
+                    "grenades": [],
+                },
+                "parser_metadata": {
+                    "parser": "demoparser2",
+                    "event_counts": {"player_death": 1, "weapon_fire": 1},
+                    "team_scope": {
+                        "team_id": "team-1",
+                        "team_name": "My Stack",
+                        "requested_players": ["Entry", "Support", "Anchor"],
+                        "matched_players": ["Entry", "Support"],
+                        "matched_count": 2,
+                    },
+                },
+            },
+            "analysis": {},
+        }
+
+        validation = build_demo_validation(demo)
+
+        self.assertTrue(validation["is_valid"])
+        self.assertEqual(validation["health"], "warning")
+        self.assertEqual(validation["event_counts"]["player_death"], 1)
+        self.assertEqual(validation["table_counts"]["rounds"], 2)
+        self.assertEqual(validation["team_scope"]["missing_players"], ["Anchor"])
+        self.assertEqual(validation["side_mapping"]["coverage_percent"], 50)
 
     def test_team_demo_summary_aggregates_parsed_demos(self):
         team = {
@@ -552,6 +633,109 @@ class DemoAnalyzerTests(unittest.TestCase):
         self.assertIn("retake_won", rounds["tag_counts"])
         self.assertIn("retake_lost", rounds["tag_counts"])
         self.assertIn("bomb_defused_against", rounds["tag_counts"])
+
+    def test_team_dashboard_combines_summaries_quality_and_problem_rounds(self):
+        team = {
+            "team_id": "team-1",
+            "name": "My Stack",
+            "players": [
+                {"nickname": "Entry", "steam_id": "1"},
+                {"nickname": "Support", "steam_id": "2"},
+                {"nickname": "Anchor", "steam_id": None},
+            ],
+        }
+        demos = [
+            {
+                "demo_id": "demo-1",
+                "file_name": "demo-1.dem",
+                "status": "parsed",
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "extracted": {
+                    "map": "de_mirage",
+                    "score": {"Alpha": 11, "Bravo": 13},
+                    "players": [
+                        {"nickname": "Entry", "team": "Alpha", "steam_id": "1"},
+                        {"nickname": "Support", "team": "Alpha", "steam_id": "2"},
+                    ],
+                    "normalized_tables": {
+                        "rounds": [
+                            {"round": 1, "tick": 1000, "winner": "CT", "team_side": "T", "team_result": "loss"},
+                            {"round": 2, "tick": 2000, "winner": "CT", "team_side": "T", "team_result": "loss"},
+                        ],
+                        "kills": [
+                            {
+                                "round": 1,
+                                "tick": 100,
+                                "attacker_steamid": "1",
+                                "attacker_name": "Entry",
+                                "user_steamid": "9",
+                                "user_name": "Enemy",
+                            },
+                            {
+                                "round": 2,
+                                "tick": 1100,
+                                "attacker_steamid": "8",
+                                "attacker_name": "Enemy2",
+                                "user_steamid": "1",
+                                "user_name": "Entry",
+                            },
+                        ],
+                        "damages": [],
+                        "shots": [{"round": 1, "tick": 50, "user_steamid": "1"}],
+                        "bomb": [
+                            {"round": 2, "tick": 1700, "event_type": "planted", "site": "A", "user_name": "Support"},
+                            {"round": 2, "tick": 1900, "event_type": "defused", "site": "A", "user_name": "Enemy2"},
+                        ],
+                        "grenades": [],
+                    },
+                    "parser_metadata": {
+                        "parser": "demoparser2",
+                        "event_counts": {"player_death": 2, "weapon_fire": 1},
+                        "team_scope": {
+                            "team_id": "team-1",
+                            "team_name": "My Stack",
+                            "requested_players": ["Entry", "Support", "Anchor"],
+                            "matched_players": ["Entry", "Support"],
+                            "matched_count": 2,
+                            "detected_team_names": ["Alpha"],
+                        },
+                    },
+                },
+                "analysis": {
+                    "map": "de_mirage",
+                    "score": {"Alpha": 11, "Bravo": 13},
+                    "rounds_analyzed": 2,
+                    "team_scope": {
+                        "team_id": "team-1",
+                        "team_name": "My Stack",
+                        "requested_players": ["Entry", "Support", "Anchor"],
+                        "matched_players": ["Entry", "Support"],
+                        "matched_count": 2,
+                        "detected_team_names": ["Alpha"],
+                    },
+                    "players": [
+                        {"nickname": "Entry", "steam_id": "1", "kills": 14, "deaths": 16, "assists": 2, "kd": 0.88, "adr": 74},
+                        {"nickname": "Support", "steam_id": "2", "kills": 10, "deaths": 14, "assists": 6, "kd": 0.71, "adr": 68},
+                    ],
+                },
+            }
+        ]
+
+        dashboard = build_team_dashboard(team, demos, problem_rounds_limit=5)
+
+        self.assertEqual(dashboard["team_id"], "team-1")
+        self.assertIn("demo_summary", dashboard)
+        self.assertIn("players_summary", dashboard)
+        self.assertIn("maps_summary", dashboard)
+        self.assertIn("tactics_summary", dashboard)
+        self.assertIn("objective_summary", dashboard)
+        self.assertEqual(dashboard["rounds_summary"]["rounds_matched"], 2)
+        self.assertEqual(dashboard["data_quality"]["demos_checked"], 1)
+        self.assertEqual(dashboard["data_quality"]["health_counts"]["warning"], 1)
+        self.assertEqual(dashboard["data_quality"]["demos"][0]["missing_players"], ["Anchor"])
+        self.assertTrue(dashboard["recent_problem_rounds"])
+        self.assertIn("postplant_lost", dashboard["recent_problem_rounds"][0]["problem_tags"])
+        self.assertEqual(dashboard["top_recommendations"], [])
 
 
 if __name__ == "__main__":
