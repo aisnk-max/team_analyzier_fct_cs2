@@ -554,6 +554,23 @@ async def _build_player_summary(nickname: str, limit: int, force_refresh: bool) 
     return summarize_recent_matches(player, match_history, match_stats_by_id)
 
 
+async def _build_player_analytics(nickname: str, limit: int, force_refresh: bool) -> dict:
+    player, match_history, match_stats_by_id = await _fetch_player_match_data(nickname, limit, force_refresh)
+    summary = summarize_recent_matches(player, match_history, match_stats_by_id)
+    advanced_summary = build_advanced_summary(player, match_history, match_stats_by_id)
+    insights = build_player_insights(advanced_summary)
+    map_insights = build_map_insights(advanced_summary)
+    action_plan = build_action_plan(advanced_summary, insights, map_insights)
+
+    return {
+        "summary": summary,
+        "advancedSummary": advanced_summary,
+        "insights": insights,
+        "mapInsights": map_insights,
+        "actionPlan": action_plan,
+    }
+
+
 async def _build_cached_team_endpoint(payload: TeamAnalyticsRequest, endpoint_type: str) -> dict:
     tracker = AnalysisRequestTracker(payload.max_faceit_requests_per_analysis)
     cached_response, players, cache_key = await _get_cached_team_response(payload, endpoint_type, tracker)
@@ -648,6 +665,23 @@ async def get_player_summary(
     ),
 ) -> dict:
     return await _build_player_summary(nickname, limit, force_refresh)
+
+
+@app.get("/player/{nickname}/analytics")
+async def get_player_analytics(
+    nickname: str,
+    limit: int = Query(
+        default=settings.default_match_limit,
+        ge=1,
+        le=100,
+        description="Number of recent CS2 matches to analyze.",
+    ),
+    force_refresh: bool = Query(
+        default=False,
+        description="Bypass SQLite cache and fetch fresh FACEIT data.",
+    ),
+) -> dict:
+    return await _build_player_analytics(nickname, limit, force_refresh)
 
 
 @app.get("/player/{nickname}/advanced-summary")

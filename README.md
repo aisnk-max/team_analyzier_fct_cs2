@@ -121,6 +121,22 @@ Unavailable FACEIT stats are returned as `null` instead of failing the request.
 
 FACEIT match history does not provide reliable historical ELO deltas, so this API only returns current `faceit_elo` and `skill_level` from the player profile. It does not estimate or return per-match ELO changes.
 
+### Player analytics bundle
+
+```http
+GET /player/{nickname}/analytics?limit=50&force_refresh=false
+```
+
+Returns the dashboard bundle in one backend pass:
+
+- summary
+- advancedSummary
+- insights
+- mapInsights
+- actionPlan
+
+The React dashboard uses this endpoint to avoid calling five player analytics endpoints for the same nickname and match window.
+
 ### Advanced summary
 
 ```http
@@ -400,6 +416,7 @@ http://127.0.0.1:8000/docs
 Or test from PowerShell:
 
 ```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/player/s1mple/analytics?limit=50&force_refresh=true"
 Invoke-RestMethod "http://127.0.0.1:8000/player/s1mple/summary?limit=50&force_refresh=true"
 Invoke-RestMethod "http://127.0.0.1:8000/player/s1mple/advanced-summary?limit=50&force_refresh=true"
 Invoke-RestMethod "http://127.0.0.1:8000/player/s1mple/insights?limit=50&force_refresh=true"

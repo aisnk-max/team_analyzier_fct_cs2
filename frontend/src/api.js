@@ -54,17 +54,7 @@ async function postJson(path, body) {
 
 export async function fetchPlayerAnalytics(nickname, limit = 50) {
   const encodedNickname = encodeURIComponent(nickname.trim());
-  const query = `limit=${limit}`;
-
-  const [summary, advancedSummary, insights, mapInsights, actionPlan] = await Promise.all([
-    fetchJson(`/player/${encodedNickname}/summary?${query}`),
-    fetchJson(`/player/${encodedNickname}/advanced-summary?${query}`),
-    fetchJson(`/player/${encodedNickname}/insights?${query}`),
-    fetchJson(`/player/${encodedNickname}/map-insights?${query}`),
-    fetchJson(`/player/${encodedNickname}/action-plan?${query}`),
-  ]);
-
-  return { summary, advancedSummary, insights, mapInsights, actionPlan };
+  return fetchJson(`/player/${encodedNickname}/analytics?limit=${limit}`);
 }
 
 export async function fetchPlayerInsights(nickname, limit = 50) {
