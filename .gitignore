@@ -1,0 +1,12 @@
+.env
+cred.env
+__pycache__/
+*.py[cod]
+uvicorn.*.log
+*.log
+.venv/
+data/cache.db
+data/demo_analysis.db
+data/demos/
+frontend/node_modules/
+frontend/dist/
