@@ -2721,6 +2721,247 @@ def _recent_problem_rounds(rounds_summary: dict[str, Any], limit: int = 12) -> l
     return problem_rounds[:limit]
 
 
+def _recommendation(
+    recommendation_id: str,
+    severity: str,
+    category: str,
+    title: str,
+    detail: str,
+    action: str,
+    metric: dict[str, Any],
+    scope: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "id": recommendation_id,
+        "severity": severity,
+        "category": category,
+        "title": title,
+        "detail": detail,
+        "action": action,
+        "metric": metric,
+        "scope": scope,
+    }
+
+
+def _severity_rank(value: str) -> int:
+    return {"critical": 4, "high": 3, "medium": 2, "low": 1}.get(value, 0)
+
+
+def _build_team_recommendations_from_summaries(
+    team: dict[str, Any],
+    demos_count: int,
+    maps_summary: dict[str, Any],
+    tactics_summary: dict[str, Any],
+    objective_summary: dict[str, Any],
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    recommendations = []
+    tactics_team = tactics_summary.get("team") or {}
+    objective_team = objective_summary.get("team") or {}
+    trade_opportunities = (tactics_team.get("traded_deaths") or 0) + (tactics_team.get("untraded_deaths") or 0)
+    traded_death_rate = tactics_team.get("traded_death_rate")
+
+    if trade_opportunities >= 3 and traded_death_rate is not None and traded_death_rate < 45:
+        recommendations.append(
+            _recommendation(
+                "team-low-trade-rate",
+                "high" if traded_death_rate < 30 else "medium",
+                "trading",
+                "Spacing and trading need attention",
+                f"Only {traded_death_rate}% of team deaths were traded across {trade_opportunities} trade opportunities.",
+                "Review lost contact rounds and assign a close trade partner for every first-contact route.",
+                {
+                    "name": "traded_death_rate",
+                    "value": traded_death_rate,
+                    "unit": "percent",
+                    "sample": trade_opportunities,
+                    "threshold": 45,
+                },
+                {"type": "team", "team_id": team.get("team_id"), "team_name": team.get("name")},
+            )
+        )
+
+    postplant_attempts = (objective_team.get("plants_won") or 0) + (objective_team.get("plants_lost") or 0)
+    postplant_conversion = objective_team.get("postplant_conversion")
+    if postplant_attempts >= 3 and postplant_conversion is not None and postplant_conversion < 50:
+        recommendations.append(
+            _recommendation(
+                "team-low-postplant-conversion",
+                "high" if postplant_conversion < 35 else "medium",
+                "objective",
+                "Post-plant setups need work",
+                f"The team converted {postplant_conversion}% of T-side post-plants across {postplant_attempts} planted rounds.",
+                "Audit spacing after the plant: define default crossfires, smoke refreshes, and who plays first contact.",
+                {
+                    "name": "postplant_conversion",
+                    "value": postplant_conversion,
+                    "unit": "percent",
+                    "sample": postplant_attempts,
+                    "threshold": 50,
+                },
+                {"type": "team", "team_id": team.get("team_id"), "team_name": team.get("name")},
+            )
+        )
+
+    retake_attempts = objective_team.get("retake_attempts") or 0
+    retake_success = objective_team.get("retake_success")
+    if retake_attempts >= 3 and retake_success is not None and retake_success < 40:
+        recommendations.append(
+            _recommendation(
+                "team-low-retake-success",
+                "high" if retake_success < 25 else "medium",
+                "objective",
+                "Retake protocols are weak",
+                f"The team won {retake_success}% of CT retakes across {retake_attempts} attempts.",
+                "Create two repeatable retake protocols per bombsite: flash order, defuse cover, and late flank timing.",
+                {
+                    "name": "retake_success",
+                    "value": retake_success,
+                    "unit": "percent",
+                    "sample": retake_attempts,
+                    "threshold": 40,
+                },
+                {"type": "team", "team_id": team.get("team_id"), "team_name": team.get("name")},
+            )
+        )
+
+    for player in tactics_summary.get("players") or []:
+        player_trade_opportunities = (player.get("traded_deaths") or 0) + (player.get("untraded_deaths") or 0)
+        player_traded_rate = player.get("traded_death_rate")
+        if player_trade_opportunities < 3 or (player.get("untraded_deaths") or 0) < 3:
+            continue
+        if player_traded_rate is not None and player_traded_rate >= 40:
+            continue
+        nickname = player.get("nickname") or "Unknown player"
+        recommendations.append(
+            _recommendation(
+                f"player-isolated-deaths-{normalize_nickname(nickname)}",
+                "medium",
+                "player",
+                f"{nickname} often dies isolated",
+                f"{nickname} has {player.get('untraded_deaths') or 0} untraded deaths across {player_trade_opportunities} trade opportunities.",
+                "Pair this player with a fixed trade buddy or move their default route closer to the pack.",
+                {
+                    "name": "untraded_deaths",
+                    "value": player.get("untraded_deaths") or 0,
+                    "unit": "count",
+                    "sample": player_trade_opportunities,
+                    "traded_death_rate": player_traded_rate,
+                },
+                {"type": "player", "nickname": nickname, "steam_id": player.get("steam_id")},
+            )
+        )
+
+    tactics_maps = {
+        row.get("map"): row
+        for row in tactics_summary.get("maps") or []
+        if row.get("map")
+    }
+    for map_row in maps_summary.get("maps") or []:
+        map_name = map_row.get("map") or "unknown"
+        map_demos = map_row.get("demos") or 0
+        if map_demos < 3:
+            recommendations.append(
+                _recommendation(
+                    f"map-low-sample-{map_name}",
+                    "low",
+                    "map_pool",
+                    f"Need more data on {map_name}",
+                    f"{map_name} has only {map_demos} analyzed demo(s), so veto conclusions are still fragile.",
+                    "Collect at least three demos on this map before making firm veto or practice decisions.",
+                    {
+                        "name": "map_demos",
+                        "value": map_demos,
+                        "unit": "count",
+                        "sample": map_demos,
+                        "threshold": 3,
+                    },
+                    {"type": "map", "map": map_name},
+                )
+            )
+
+        map_tactics = tactics_maps.get(map_name) or {}
+        winrate = map_row.get("winrate")
+        opening_success = map_tactics.get("opening_success")
+        opening_duels = (map_tactics.get("opening_kills") or 0) + (map_tactics.get("opening_deaths") or 0)
+        if (
+            map_demos >= 2
+            and winrate is not None
+            and winrate <= 40
+            and opening_success is not None
+            and opening_success < 45
+            and opening_duels >= 3
+        ):
+            recommendations.append(
+                _recommendation(
+                    f"map-weak-openings-{map_name}",
+                    "high",
+                    "map_pool",
+                    f"Review or punish {map_name} in veto",
+                    f"{map_name} has {winrate}% winrate and {opening_success}% opening success across {opening_duels} opening duels.",
+                    "Avoid picking this map until first-contact routes are fixed, or punish it in veto against stronger opponents.",
+                    {
+                        "name": "map_winrate_opening_success",
+                        "value": {"winrate": winrate, "opening_success": opening_success},
+                        "unit": "percent",
+                        "sample": opening_duels,
+                        "threshold": {"winrate": 40, "opening_success": 45},
+                    },
+                    {"type": "map", "map": map_name},
+                )
+            )
+
+    if demos_count == 0:
+        recommendations.append(
+            _recommendation(
+                "team-no-demo-data",
+                "low",
+                "data_quality",
+                "Upload demos to unlock coaching signals",
+                "No parsed demos are available for this team yet.",
+                "Upload a recent scrim or match demo, then re-open the dashboard.",
+                {"name": "demos_analyzed", "value": 0, "unit": "count", "sample": 0},
+                {"type": "team", "team_id": team.get("team_id"), "team_name": team.get("name")},
+            )
+        )
+
+    recommendations.sort(
+        key=lambda item: (
+            _severity_rank(item.get("severity") or ""),
+            item.get("metric", {}).get("sample") or 0,
+            item.get("category") or "",
+        ),
+        reverse=True,
+    )
+    return recommendations[:limit]
+
+
+def build_team_recommendations(
+    team: dict[str, Any],
+    demos: list[dict[str, Any]],
+    trade_window_ticks: int = 320,
+    limit: int = 10,
+) -> dict[str, Any]:
+    maps_summary = build_team_map_demo_summary(team, demos)
+    tactics_summary = build_team_tactics_demo_summary(team, demos, trade_window_ticks=trade_window_ticks)
+    objective_summary = build_team_objective_demo_summary(team, demos)
+    recommendations = _build_team_recommendations_from_summaries(
+        team,
+        len(demos),
+        maps_summary,
+        tactics_summary,
+        objective_summary,
+        limit=limit,
+    )
+    return {
+        "team_id": team.get("team_id"),
+        "team_name": team.get("name"),
+        "demos_analyzed": len(demos),
+        "trade_window_ticks": trade_window_ticks,
+        "recommendations": recommendations,
+    }
+
+
 def build_team_dashboard(
     team: dict[str, Any],
     demos: list[dict[str, Any]],
@@ -2737,6 +2978,14 @@ def build_team_dashboard(
         demos,
         limit=200,
         trade_window_ticks=trade_window_ticks,
+    )
+    top_recommendations = _build_team_recommendations_from_summaries(
+        team,
+        len(demos),
+        maps_summary,
+        tactics_summary,
+        objective_summary,
+        limit=10,
     )
 
     return {
@@ -2758,7 +3007,7 @@ def build_team_dashboard(
         },
         "recent_problem_rounds": _recent_problem_rounds(rounds_summary, limit=problem_rounds_limit),
         "data_quality": _demo_validation_rollup(demos),
-        "top_recommendations": [],
+        "top_recommendations": top_recommendations,
     }
 
 

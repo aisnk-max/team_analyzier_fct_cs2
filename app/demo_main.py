@@ -12,6 +12,7 @@ from app.demo_analyzer import (
     build_team_demo_summary,
     build_team_objective_demo_summary,
     build_team_player_demo_summary,
+    build_team_recommendations,
     build_team_rounds_demo_summary,
     build_team_tactics_demo_summary,
     demo_store,
@@ -168,6 +169,24 @@ async def get_team_objective_demo_summary(team_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Team not found.")
     demos = await demo_store.list_team_demos(team_id)
     return build_team_objective_demo_summary(team, demos)
+
+
+@app.get("/teams/{team_id}/recommendations")
+async def get_team_recommendations(
+    team_id: str,
+    trade_window_ticks: int = Query(default=320, ge=1, le=2000),
+    limit: int = Query(default=10, ge=1, le=50),
+) -> dict:
+    team = await demo_store.get_team(team_id)
+    if team is None:
+        raise HTTPException(status_code=404, detail="Team not found.")
+    demos = await demo_store.list_team_demos(team_id)
+    return build_team_recommendations(
+        team,
+        demos,
+        trade_window_ticks=trade_window_ticks,
+        limit=limit,
+    )
 
 
 @app.post("/teams/{team_id}/demos/upload")

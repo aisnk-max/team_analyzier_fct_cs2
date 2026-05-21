@@ -13,6 +13,7 @@ from app.demo_analyzer import (
     build_team_demo_summary,
     build_team_objective_demo_summary,
     build_team_player_demo_summary,
+    build_team_recommendations,
     build_team_rounds_demo_summary,
     build_team_tactics_demo_summary,
     build_team_scoped_extracted_data,
@@ -634,6 +635,73 @@ class DemoAnalyzerTests(unittest.TestCase):
         self.assertIn("retake_lost", rounds["tag_counts"])
         self.assertIn("bomb_defused_against", rounds["tag_counts"])
 
+    def test_team_recommendations_flags_coaching_patterns(self):
+        team = {
+            "team_id": "team-1",
+            "name": "My Stack",
+            "players": [
+                {"nickname": "Entry", "steam_id": "1"},
+                {"nickname": "Support", "steam_id": "2"},
+            ],
+        }
+        demos = []
+        for index in range(3):
+            demos.append(
+                {
+                    "demo_id": f"demo-{index + 1}",
+                    "file_name": f"demo-{index + 1}.dem",
+                    "created_at": f"2026-01-0{index + 1}T00:00:00+00:00",
+                    "extracted": {
+                        "map": "de_mirage",
+                        "score": {"Alpha": 6, "Bravo": 13},
+                        "normalized_tables": {
+                            "rounds": [
+                                {"round": 1, "team_side": "T", "team_result": "loss"},
+                                {"round": 2, "team_side": "CT", "team_result": "loss"},
+                            ],
+                            "kills": [
+                                {
+                                    "round": 1,
+                                    "tick": 100,
+                                    "attacker_steamid": "9",
+                                    "attacker_name": "Enemy",
+                                    "user_steamid": "1",
+                                    "user_name": "Entry",
+                                }
+                            ],
+                            "bomb": [
+                                {"round": 1, "tick": 500, "event_type": "planted", "site": "A", "user_name": "Support"},
+                                {"round": 1, "tick": 700, "event_type": "defused", "site": "A", "user_name": "Enemy"},
+                                {"round": 2, "tick": 500, "event_type": "planted", "site": "B", "user_name": "Enemy"},
+                            ],
+                        },
+                        "parser_metadata": {
+                            "team_scope": {"detected_team_names": ["Alpha"]},
+                        },
+                    },
+                    "analysis": {
+                        "map": "de_mirage",
+                        "score": {"Alpha": 6, "Bravo": 13},
+                        "rounds_analyzed": 2,
+                        "team_scope": {"detected_team_names": ["Alpha"]},
+                        "players": [
+                            {"nickname": "Entry", "steam_id": "1", "kills": 4, "deaths": 7, "assists": 1, "kd": 0.57, "adr": 52},
+                            {"nickname": "Support", "steam_id": "2", "kills": 5, "deaths": 6, "assists": 2, "kd": 0.83, "adr": 61},
+                        ],
+                    },
+                }
+            )
+
+        payload = build_team_recommendations(team, demos)
+        recommendation_ids = {item["id"] for item in payload["recommendations"]}
+
+        self.assertIn("team-low-trade-rate", recommendation_ids)
+        self.assertIn("team-low-postplant-conversion", recommendation_ids)
+        self.assertIn("team-low-retake-success", recommendation_ids)
+        self.assertIn("player-isolated-deaths-entry", recommendation_ids)
+        self.assertIn("map-weak-openings-de_mirage", recommendation_ids)
+        self.assertEqual(payload["recommendations"][0]["severity"], "high")
+
     def test_team_dashboard_combines_summaries_quality_and_problem_rounds(self):
         team = {
             "team_id": "team-1",
@@ -735,7 +803,8 @@ class DemoAnalyzerTests(unittest.TestCase):
         self.assertEqual(dashboard["data_quality"]["demos"][0]["missing_players"], ["Anchor"])
         self.assertTrue(dashboard["recent_problem_rounds"])
         self.assertIn("postplant_lost", dashboard["recent_problem_rounds"][0]["problem_tags"])
-        self.assertEqual(dashboard["top_recommendations"], [])
+        self.assertTrue(dashboard["top_recommendations"])
+        self.assertEqual(dashboard["top_recommendations"][0]["id"], "map-low-sample-de_mirage")
 
 
 if __name__ == "__main__":
