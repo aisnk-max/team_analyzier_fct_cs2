@@ -1393,6 +1393,206 @@ meter {
   color: var(--text);
 }
 
+.demo-dashboard {
+  display: grid;
+  gap: 18px;
+}
+
+.demo-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(280px, 0.7fr) minmax(280px, 0.8fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.demo-control-panel {
+  display: grid;
+  gap: 14px;
+}
+
+.demo-form-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.demo-control-panel label {
+  display: grid;
+  gap: 7px;
+}
+
+.demo-control-panel label span,
+.demo-control-panel > span,
+.demo-stat-grid span,
+.demo-recommendation-grid span {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 900;
+  text-transform: uppercase;
+}
+
+.demo-control-panel input,
+.demo-control-panel select,
+.demo-picker-row select,
+.demo-table-heading select {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  color: var(--text);
+  background: #0b0f15;
+  border: 1px solid #252c38;
+  border-radius: 8px;
+  outline: none;
+}
+
+.demo-control-panel input[type="file"] {
+  display: grid;
+  align-items: center;
+  padding-top: 10px;
+}
+
+.demo-control-panel input:focus,
+.demo-control-panel select:focus,
+.demo-picker-row select:focus,
+.demo-table-heading select:focus {
+  border-color: var(--orange);
+}
+
+.demo-control-panel button,
+.demo-picker-row button,
+.demo-row-actions button {
+  min-height: 40px;
+  padding: 0 14px;
+  color: #111827;
+  font-weight: 900;
+  background: var(--orange);
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.demo-control-panel button:disabled,
+.demo-row-actions button:disabled {
+  cursor: wait;
+  opacity: 0.72;
+}
+
+.demo-picker-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+}
+
+.demo-stat-grid {
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+}
+
+.demo-recommendations {
+  display: grid;
+  gap: 14px;
+}
+
+.demo-recommendation-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.demo-recommendation-grid article {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-height: 172px;
+  padding: 15px;
+  background: #0c1118;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.demo-recommendation-grid strong {
+  display: block;
+  margin-top: 8px;
+  font-size: 20px;
+  line-height: 1.12;
+}
+
+.demo-recommendation-grid p,
+.demo-recommendation-grid small {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.42;
+}
+
+.demo-recommendation-grid small {
+  color: #dbe3ef;
+}
+
+.demo-rec-high {
+  border-color: rgba(239, 68, 68, 0.48) !important;
+}
+
+.demo-rec-high strong {
+  color: #fb7185;
+}
+
+.demo-rec-medium {
+  border-color: rgba(255, 176, 32, 0.46) !important;
+}
+
+.demo-rec-medium strong {
+  color: var(--orange-2);
+}
+
+.demo-rec-low {
+  border-color: rgba(125, 211, 252, 0.38) !important;
+}
+
+.demo-rec-low strong {
+  color: var(--blue);
+}
+
+.demo-success {
+  padding: 16px;
+  color: #bbf7d0;
+  background: rgba(17, 22, 29, 0.92);
+  border: 1px solid rgba(24, 210, 123, 0.42);
+  border-radius: 12px;
+}
+
+.demo-upload-notice {
+  line-height: 1.45;
+}
+
+.demo-team-header {
+  display: grid;
+  gap: 8px;
+}
+
+.demo-table-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 260px);
+  gap: 14px;
+  align-items: start;
+}
+
+.demo-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.demo-row-actions button {
+  min-height: 32px;
+  padding: 0 10px;
+  color: var(--text);
+  background: #0b0f15;
+  border: 1px solid var(--line);
+}
+
+.demo-row-actions button:hover {
+  border-color: var(--orange);
+}
+
 .team-map-card small {
   display: inline-flex;
   width: fit-content;
@@ -2047,6 +2247,9 @@ meter {
   .team-role-grid,
   .team-adjustment-grid,
   .team-map-grid,
+  .demo-controls,
+  .demo-form-grid,
+  .demo-recommendation-grid,
   .team-map-card-wide,
   .team-map-breakdown-grid,
   .team-map-copy-grid,
@@ -2058,7 +2261,8 @@ meter {
   }
 
   .stats-grid,
-  .team-stat-grid {
+  .team-stat-grid,
+  .demo-stat-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
@@ -2097,7 +2301,9 @@ meter {
   .synergy-summary-grid,
   .synergy-risk-list,
   .plan-hero,
-  .plan-map-grid {
+  .plan-map-grid,
+  .demo-picker-row,
+  .demo-table-heading {
     grid-template-columns: 1fr;
   }
 

@@ -5,6 +5,7 @@ import AdvancedStats from "./components/AdvancedStats";
 import ActionPlan from "./components/ActionPlan";
 import ApiUsageWidget from "./components/ApiUsageWidget";
 import Charts from "./components/Charts";
+import DemoDashboard from "./components/DemoDashboard";
 import InsightsPanel from "./components/InsightsPanel";
 import MapInsights from "./components/MapInsights";
 import MapStatsTable from "./components/MapStatsTable";
@@ -115,7 +116,13 @@ export default function App() {
       <section className="topbar">
         <div>
           <p className="eyebrow">FACEIT CS2 Analyzer</p>
-          <h1>{activeTab === "personal" ? "Personal Performance Dashboard" : "Team Performance Dashboard"}</h1>
+          <h1>
+            {activeTab === "personal"
+              ? "Personal Performance Dashboard"
+              : activeTab === "team"
+                ? "Team Performance Dashboard"
+                : "Demo Tactical Dashboard"}
+          </h1>
         </div>
         {activeTab === "personal" && (
           <PlayerSearch
@@ -129,7 +136,7 @@ export default function App() {
         )}
       </section>
 
-      <ApiUsageWidget />
+      {activeTab !== "demo" && <ApiUsageWidget />}
 
       <nav className="mode-tabs" aria-label="Analytics mode">
         <button
@@ -146,9 +153,18 @@ export default function App() {
         >
           Team Analytics
         </button>
+        <button
+          className={`mode-tab ${activeTab === "demo" ? "mode-tab-active" : ""}`}
+          type="button"
+          onClick={() => setActiveTab("demo")}
+        >
+          Demo Dashboard
+        </button>
       </nav>
 
       {activeTab === "team" && <TeamAnalytics />}
+
+      {activeTab === "demo" && <DemoDashboard />}
 
       {activeTab === "personal" && (
         <>

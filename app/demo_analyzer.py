@@ -81,6 +81,34 @@ def normalize_nickname(value: str) -> str:
     return value.strip().casefold()
 
 
+def team_player_identity_maps(team: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    by_steam_id = {
+        str(player.get("steam_id")): player
+        for player in team.get("players", [])
+        if player.get("steam_id")
+    }
+    by_nickname = {
+        normalize_nickname(player.get("nickname") or ""): player
+        for player in team.get("players", [])
+        if player.get("nickname")
+    }
+    return by_steam_id, by_nickname
+
+
+def canonical_team_player_for_demo_player(
+    player: dict[str, Any],
+    team_players_by_steam: dict[str, dict[str, Any]],
+    team_players_by_nickname: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    steam_id = player.get("steam_id")
+    if steam_id and str(steam_id) in team_players_by_steam:
+        return team_players_by_steam[str(steam_id)]
+    nickname = player.get("nickname")
+    if nickname:
+        return team_players_by_nickname.get(normalize_nickname(nickname))
+    return None
+
+
 def side_from_team_number(value: Any) -> Optional[str]:
     try:
         team_number = int(value)
@@ -693,6 +721,60 @@ class DemoStore:
             raise RuntimeError("Stored demo could not be read back.")
         return demo
 
+    async def get_demo_by_sha256(self, file_sha256: str) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_demo_by_sha256_sync, file_sha256)
+
+    def _get_demo_by_sha256_sync(self, file_sha256: str) -> Optional[dict[str, Any]]:
+        self._ensure_initialized_sync()
+
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            row = connection.execute(
+                """
+                SELECT demo_id
+                FROM demos
+                WHERE file_sha256 = ?
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                (file_sha256,),
+            ).fetchone()
+
+        if not row:
+            return None
+        return self._get_demo_sync(row["demo_id"])
+
+    async def delete_demo(self, demo_id: str, delete_file: bool = True) -> bool:
+        return await asyncio.to_thread(self._delete_demo_sync, demo_id, delete_file)
+
+    def _delete_demo_sync(self, demo_id: str, delete_file: bool = True) -> bool:
+        self._ensure_initialized_sync()
+        demo = self._get_demo_sync(demo_id)
+        if demo is None:
+            return False
+
+        with self._connect() as connection:
+            for table_name in (
+                "demo_rounds",
+                "demo_kills",
+                "demo_damages",
+                "demo_shots",
+                "demo_bomb_events",
+                "demo_grenades",
+            ):
+                connection.execute(f"DELETE FROM {table_name} WHERE demo_id = ?", (demo_id,))
+            connection.execute("DELETE FROM demos WHERE demo_id = ?", (demo_id,))
+
+        if delete_file and demo.get("file_path"):
+            file_path = Path(demo["file_path"])
+            try:
+                if file_path.exists() and file_path.is_file():
+                    file_path.unlink()
+            except OSError:
+                pass
+
+        return True
+
     def _store_normalized_tables_sync(self, demo_id: str, tables: dict[str, list[dict[str, Any]]]) -> None:
         with self._connect() as connection:
             for table_name in (
@@ -1028,6 +1110,103 @@ def build_demo_analysis(extracted_data: DemoExtractedData) -> dict[str, Any]:
         "team_summary": team_summary,
         "top_fragger": players[0] if players else None,
         "parser_metadata": extracted_data.parser_metadata,
+    }
+
+
+def _table_row_counts(tables: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
+    return {
+        table_name: len(tables.get(table_name) or [])
+        for table_name in ("rounds", "kills", "damages", "shots", "bomb", "grenades")
+    }
+
+
+def build_demo_validation(demo: dict[str, Any]) -> dict[str, Any]:
+    extracted = demo.get("extracted") or {}
+    analysis = demo.get("analysis") or {}
+    parser_metadata = extracted.get("parser_metadata") or analysis.get("parser_metadata") or {}
+    team_scope = analysis.get("team_scope") or parser_metadata.get("team_scope") or {}
+    tables = extracted.get("normalized_tables") or {}
+    rounds = tables.get("rounds") or extracted.get("rounds") or []
+    players = extracted.get("players") or []
+    event_counts = parser_metadata.get("event_counts") or {}
+    warnings = []
+    errors = []
+
+    table_counts = _table_row_counts(tables)
+    matched_players = team_scope.get("matched_players") or []
+    requested_players = team_scope.get("requested_players") or []
+    missing_players = [
+        player
+        for player in requested_players
+        if normalize_nickname(player) not in {normalize_nickname(match) for match in matched_players}
+    ]
+
+    if demo.get("status") != "parsed":
+        errors.append("Demo has not been parsed successfully.")
+    if not extracted:
+        errors.append("No extracted payload is stored for this demo.")
+    if not players:
+        warnings.append("No players were extracted.")
+    if not rounds:
+        warnings.append("No rounds were extracted.")
+    elif len(rounds) < 12:
+        warnings.append("Round count is unusually low.")
+    elif len(rounds) > 60:
+        warnings.append("Round count is unusually high.")
+    if requested_players and missing_players:
+        warnings.append("Some requested team players were not matched in the demo.")
+    if table_counts["kills"] == 0 and event_counts.get("player_death", 0) == 0:
+        warnings.append("No kill events were detected.")
+    if table_counts["shots"] == 0 and event_counts.get("weapon_fire", 0) == 0:
+        warnings.append("No shot events were detected.")
+
+    side_mapped_rounds = sum(1 for round_data in rounds if round_data.get("team_side") in ("T", "CT"))
+    side_sampled_rounds = sum(1 for round_data in rounds if (round_data.get("side_sample_size") or 0) > 0)
+    side_mapping_coverage = round((side_mapped_rounds / len(rounds)) * 100, 2) if rounds else None
+    side_sample_coverage = round((side_sampled_rounds / len(rounds)) * 100, 2) if rounds else None
+
+    if requested_players and rounds and side_mapping_coverage is not None and side_mapping_coverage < 80:
+        warnings.append("Side mapping coverage is low for team rounds.")
+
+    return {
+        "demo_id": demo.get("demo_id"),
+        "status": demo.get("status"),
+        "is_valid": not errors,
+        "health": "error" if errors else "warning" if warnings else "ok",
+        "errors": errors,
+        "warnings": warnings,
+        "parser": parser_metadata.get("parser"),
+        "map": extracted.get("map") or demo.get("map_name"),
+        "match_id": extracted.get("match_id") or demo.get("match_id"),
+        "round_count": len(rounds),
+        "round_count_sanity": {
+            "status": "ok" if 12 <= len(rounds) <= 60 else "warning",
+            "expected_min": 12,
+            "expected_max": 60,
+        },
+        "event_counts": event_counts,
+        "table_counts": table_counts,
+        "players": {
+            "extracted_count": len(players),
+            "names": [player.get("nickname") for player in players if player.get("nickname")],
+        },
+        "team_scope": {
+            "team_id": team_scope.get("team_id") or demo.get("team_id"),
+            "team_name": team_scope.get("team_name"),
+            "requested_players": requested_players,
+            "matched_players": matched_players,
+            "matched_count": team_scope.get("matched_count", len(matched_players)),
+            "missing_players": missing_players,
+            "detected_team_names": team_scope.get("detected_team_names") or [],
+        },
+        "side_mapping": {
+            "rounds_total": len(rounds),
+            "rounds_with_team_side": side_mapped_rounds,
+            "rounds_with_side_sample": side_sampled_rounds,
+            "coverage_percent": side_mapping_coverage,
+            "sample_coverage_percent": side_sample_coverage,
+        },
+        "parser_error": demo.get("parser_error"),
     }
 
 
@@ -1410,12 +1589,14 @@ def _trend_summary(rows: list[dict[str, Any]], recent_count: int = 5) -> dict[st
 
 def build_team_player_demo_summary(team: dict[str, Any], demos: list[dict[str, Any]]) -> dict[str, Any]:
     player_buckets: dict[str, dict[str, Any]] = {}
+    team_players_by_steam, team_players_by_nickname = team_player_identity_maps(team)
 
     for team_player in team.get("players", []):
         nickname = team_player.get("nickname")
         if not nickname:
             continue
-        player_buckets[nickname] = {
+        key = f"steam:{team_player.get('steam_id')}" if team_player.get("steam_id") else f"name:{normalize_nickname(nickname)}"
+        player_buckets[key] = {
             "nickname": nickname,
             "steam_id": team_player.get("steam_id"),
             "faceit_player_id": team_player.get("faceit_player_id"),
@@ -1427,6 +1608,32 @@ def build_team_player_demo_summary(team: dict[str, Any], demos: list[dict[str, A
             "bomb_plants": 0,
             "bomb_defuses": 0,
         }
+
+    def bucket_for_player(player: dict[str, Any]) -> dict[str, Any]:
+        canonical_player = canonical_team_player_for_demo_player(player, team_players_by_steam, team_players_by_nickname)
+        steam_id = player.get("steam_id") or canonical_player.get("steam_id") if canonical_player else player.get("steam_id")
+        nickname = (
+            canonical_player.get("nickname")
+            if canonical_player and canonical_player.get("nickname")
+            else player.get("nickname")
+        )
+        key = f"steam:{steam_id}" if steam_id else f"name:{normalize_nickname(nickname or 'unknown')}"
+        if key not in player_buckets:
+            player_buckets[key] = {
+                "nickname": nickname or "unknown",
+                "steam_id": steam_id,
+                "faceit_player_id": canonical_player.get("faceit_player_id") if canonical_player else None,
+                "faceit_nickname": canonical_player.get("faceit_nickname") if canonical_player else None,
+                "demos": [],
+                "maps": {},
+                "shots_fired": 0,
+                "grenades_thrown": 0,
+                "bomb_plants": 0,
+                "bomb_defuses": 0,
+            }
+        bucket = player_buckets[key]
+        bucket["steam_id"] = bucket.get("steam_id") or steam_id
+        return bucket
 
     for demo in demos:
         analysis = demo.get("analysis") or {}
@@ -1443,42 +1650,28 @@ def build_team_player_demo_summary(team: dict[str, Any], demos: list[dict[str, A
             nickname = player.get("nickname")
             if not nickname:
                 continue
-            if nickname not in player_buckets:
-                player_buckets[nickname] = {
-                    "nickname": nickname,
-                    "steam_id": player.get("steam_id"),
-                    "faceit_player_id": None,
-                    "faceit_nickname": None,
-                    "demos": [],
-                    "maps": {},
-                    "shots_fired": 0,
-                    "grenades_thrown": 0,
-                    "bomb_plants": 0,
-                    "bomb_defuses": 0,
-                }
-            bucket = player_buckets[nickname]
-            bucket["steam_id"] = bucket.get("steam_id") or player.get("steam_id")
+            bucket = bucket_for_player(player)
             bucket["demos"].append(_player_demo_row(demo, player))
             bucket["maps"][map_name] = bucket["maps"].get(map_name, 0) + 1
 
         for shot in normalized_tables.get("shots", []):
             player = players_by_steam.get(str(shot.get("user_steamid")))
-            if player and player.get("nickname") in player_buckets:
-                player_buckets[player["nickname"]]["shots_fired"] += 1
+            if player:
+                bucket_for_player(player)["shots_fired"] += 1
 
         for grenade in normalized_tables.get("grenades", []):
             player = players_by_steam.get(str(grenade.get("user_steamid")))
-            if player and player.get("nickname") in player_buckets:
-                player_buckets[player["nickname"]]["grenades_thrown"] += 1
+            if player:
+                bucket_for_player(player)["grenades_thrown"] += 1
 
         for bomb_event in normalized_tables.get("bomb", []):
             player = players_by_steam.get(str(bomb_event.get("user_steamid")))
-            if not player or player.get("nickname") not in player_buckets:
+            if not player:
                 continue
             if bomb_event.get("event_type") == "planted":
-                player_buckets[player["nickname"]]["bomb_plants"] += 1
+                bucket_for_player(player)["bomb_plants"] += 1
             elif bomb_event.get("event_type") == "defused":
-                player_buckets[player["nickname"]]["bomb_defuses"] += 1
+                bucket_for_player(player)["bomb_defuses"] += 1
 
     player_summaries = []
     for bucket in player_buckets.values():
@@ -1740,6 +1933,7 @@ def build_team_tactics_demo_summary(
     demos: list[dict[str, Any]],
     trade_window_ticks: int = 320,
 ) -> dict[str, Any]:
+    team_players_by_steam, team_players_by_nickname = team_player_identity_maps(team)
     team_steam_ids = {
         str(player.get("steam_id"))
         for player in team.get("players", [])
@@ -1763,8 +1957,13 @@ def build_team_tactics_demo_summary(
     def player_bucket(nickname: str, steam_id: Optional[str]) -> dict[str, Any]:
         key = steam_id or nickname
         if key not in player_buckets:
+            canonical_player = None
+            if steam_id and str(steam_id) in team_players_by_steam:
+                canonical_player = team_players_by_steam[str(steam_id)]
+            elif nickname:
+                canonical_player = team_players_by_nickname.get(normalize_nickname(nickname))
             player_buckets[key] = {
-                "nickname": nickname,
+                "nickname": (canonical_player.get("nickname") if canonical_player else None) or nickname,
                 "steam_id": steam_id,
                 "opening_kills": 0,
                 "opening_deaths": 0,
@@ -2485,6 +2684,381 @@ def build_team_objective_demo_summary(team: dict[str, Any], demos: list[dict[str
     }
 
 
+def _demo_validation_rollup(demos: list[dict[str, Any]]) -> dict[str, Any]:
+    validations = [build_demo_validation(demo) for demo in demos]
+    health_counts = {"ok": 0, "warning": 0, "error": 0}
+    warning_counts: dict[str, int] = {}
+    error_counts: dict[str, int] = {}
+
+    for validation in validations:
+        health = validation.get("health") or "error"
+        health_counts[health] = health_counts.get(health, 0) + 1
+        for warning in validation.get("warnings") or []:
+            warning_counts[warning] = warning_counts.get(warning, 0) + 1
+        for error in validation.get("errors") or []:
+            error_counts[error] = error_counts.get(error, 0) + 1
+
+    return {
+        "demos_checked": len(validations),
+        "health_counts": health_counts,
+        "warnings": dict(sorted(warning_counts.items(), key=lambda item: item[1], reverse=True)),
+        "errors": dict(sorted(error_counts.items(), key=lambda item: item[1], reverse=True)),
+        "demos": [
+            {
+                "demo_id": validation.get("demo_id"),
+                "status": validation.get("status"),
+                "health": validation.get("health"),
+                "map": validation.get("map"),
+                "round_count": validation.get("round_count"),
+                "warnings": validation.get("warnings") or [],
+                "errors": validation.get("errors") or [],
+                "matched_count": validation.get("team_scope", {}).get("matched_count"),
+                "missing_players": validation.get("team_scope", {}).get("missing_players") or [],
+                "side_mapping_coverage": validation.get("side_mapping", {}).get("coverage_percent"),
+            }
+            for validation in validations
+        ],
+    }
+
+
+def _problem_round_score(round_data: dict[str, Any]) -> int:
+    weights = {
+        "postplant_lost": 5,
+        "retake_lost": 5,
+        "lost_after_opening_kill": 4,
+        "bomb_defused_against": 4,
+        "untraded_death": 3,
+        "opening_death": 2,
+        "bomb_planted_lost": 2,
+    }
+    return sum(weights.get(tag, 0) for tag in round_data.get("tags") or [])
+
+
+def _recent_problem_rounds(rounds_summary: dict[str, Any], limit: int = 12) -> list[dict[str, Any]]:
+    problem_tags = {
+        "untraded_death",
+        "lost_after_opening_kill",
+        "postplant_lost",
+        "retake_lost",
+        "bomb_defused_against",
+        "bomb_planted_lost",
+        "opening_death",
+    }
+    problem_rounds = []
+
+    for round_data in rounds_summary.get("rounds") or []:
+        matched_tags = sorted(problem_tags.intersection(round_data.get("tags") or []))
+        if not matched_tags:
+            continue
+        problem_rounds.append(
+            {
+                **round_data,
+                "problem_tags": matched_tags,
+                "severity": _problem_round_score(round_data),
+            }
+        )
+
+    problem_rounds.sort(
+        key=lambda item: (
+            item.get("created_at") or "",
+            item.get("severity") or 0,
+            item.get("round") or 0,
+        ),
+        reverse=True,
+    )
+    return problem_rounds[:limit]
+
+
+def _recommendation(
+    recommendation_id: str,
+    severity: str,
+    category: str,
+    title: str,
+    detail: str,
+    action: str,
+    metric: dict[str, Any],
+    scope: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "id": recommendation_id,
+        "severity": severity,
+        "category": category,
+        "title": title,
+        "detail": detail,
+        "action": action,
+        "metric": metric,
+        "scope": scope,
+    }
+
+
+def _severity_rank(value: str) -> int:
+    return {"critical": 4, "high": 3, "medium": 2, "low": 1}.get(value, 0)
+
+
+def _build_team_recommendations_from_summaries(
+    team: dict[str, Any],
+    demos_count: int,
+    maps_summary: dict[str, Any],
+    tactics_summary: dict[str, Any],
+    objective_summary: dict[str, Any],
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    recommendations = []
+    tactics_team = tactics_summary.get("team") or {}
+    objective_team = objective_summary.get("team") or {}
+    trade_opportunities = (tactics_team.get("traded_deaths") or 0) + (tactics_team.get("untraded_deaths") or 0)
+    traded_death_rate = tactics_team.get("traded_death_rate")
+
+    if trade_opportunities >= 3 and traded_death_rate is not None and traded_death_rate < 45:
+        recommendations.append(
+            _recommendation(
+                "team-low-trade-rate",
+                "high" if traded_death_rate < 30 else "medium",
+                "trading",
+                "Spacing and trading need attention",
+                f"Only {traded_death_rate}% of team deaths were traded across {trade_opportunities} trade opportunities.",
+                "Review lost contact rounds and assign a close trade partner for every first-contact route.",
+                {
+                    "name": "traded_death_rate",
+                    "value": traded_death_rate,
+                    "unit": "percent",
+                    "sample": trade_opportunities,
+                    "threshold": 45,
+                },
+                {"type": "team", "team_id": team.get("team_id"), "team_name": team.get("name")},
+            )
+        )
+
+    postplant_attempts = (objective_team.get("plants_won") or 0) + (objective_team.get("plants_lost") or 0)
+    postplant_conversion = objective_team.get("postplant_conversion")
+    if postplant_attempts >= 3 and postplant_conversion is not None and postplant_conversion < 50:
+        recommendations.append(
+            _recommendation(
+                "team-low-postplant-conversion",
+                "high" if postplant_conversion < 35 else "medium",
+                "objective",
+                "Post-plant setups need work",
+                f"The team converted {postplant_conversion}% of T-side post-plants across {postplant_attempts} planted rounds.",
+                "Audit spacing after the plant: define default crossfires, smoke refreshes, and who plays first contact.",
+                {
+                    "name": "postplant_conversion",
+                    "value": postplant_conversion,
+                    "unit": "percent",
+                    "sample": postplant_attempts,
+                    "threshold": 50,
+                },
+                {"type": "team", "team_id": team.get("team_id"), "team_name": team.get("name")},
+            )
+        )
+
+    retake_attempts = objective_team.get("retake_attempts") or 0
+    retake_success = objective_team.get("retake_success")
+    if retake_attempts >= 3 and retake_success is not None and retake_success < 40:
+        recommendations.append(
+            _recommendation(
+                "team-low-retake-success",
+                "high" if retake_success < 25 else "medium",
+                "objective",
+                "Retake protocols are weak",
+                f"The team won {retake_success}% of CT retakes across {retake_attempts} attempts.",
+                "Create two repeatable retake protocols per bombsite: flash order, defuse cover, and late flank timing.",
+                {
+                    "name": "retake_success",
+                    "value": retake_success,
+                    "unit": "percent",
+                    "sample": retake_attempts,
+                    "threshold": 40,
+                },
+                {"type": "team", "team_id": team.get("team_id"), "team_name": team.get("name")},
+            )
+        )
+
+    for player in tactics_summary.get("players") or []:
+        player_trade_opportunities = (player.get("traded_deaths") or 0) + (player.get("untraded_deaths") or 0)
+        player_traded_rate = player.get("traded_death_rate")
+        if player_trade_opportunities < 3 or (player.get("untraded_deaths") or 0) < 3:
+            continue
+        if player_traded_rate is not None and player_traded_rate >= 40:
+            continue
+        nickname = player.get("nickname") or "Unknown player"
+        recommendations.append(
+            _recommendation(
+                f"player-isolated-deaths-{normalize_nickname(nickname)}",
+                "medium",
+                "player",
+                f"{nickname} often dies isolated",
+                f"{nickname} has {player.get('untraded_deaths') or 0} untraded deaths across {player_trade_opportunities} trade opportunities.",
+                "Pair this player with a fixed trade buddy or move their default route closer to the pack.",
+                {
+                    "name": "untraded_deaths",
+                    "value": player.get("untraded_deaths") or 0,
+                    "unit": "count",
+                    "sample": player_trade_opportunities,
+                    "traded_death_rate": player_traded_rate,
+                },
+                {"type": "player", "nickname": nickname, "steam_id": player.get("steam_id")},
+            )
+        )
+
+    tactics_maps = {
+        row.get("map"): row
+        for row in tactics_summary.get("maps") or []
+        if row.get("map")
+    }
+    for map_row in maps_summary.get("maps") or []:
+        map_name = map_row.get("map") or "unknown"
+        map_demos = map_row.get("demos") or 0
+        if map_demos < 3:
+            recommendations.append(
+                _recommendation(
+                    f"map-low-sample-{map_name}",
+                    "low",
+                    "map_pool",
+                    f"Need more data on {map_name}",
+                    f"{map_name} has only {map_demos} analyzed demo(s), so veto conclusions are still fragile.",
+                    "Collect at least three demos on this map before making firm veto or practice decisions.",
+                    {
+                        "name": "map_demos",
+                        "value": map_demos,
+                        "unit": "count",
+                        "sample": map_demos,
+                        "threshold": 3,
+                    },
+                    {"type": "map", "map": map_name},
+                )
+            )
+
+        map_tactics = tactics_maps.get(map_name) or {}
+        winrate = map_row.get("winrate")
+        opening_success = map_tactics.get("opening_success")
+        opening_duels = (map_tactics.get("opening_kills") or 0) + (map_tactics.get("opening_deaths") or 0)
+        if (
+            map_demos >= 2
+            and winrate is not None
+            and winrate <= 40
+            and opening_success is not None
+            and opening_success < 45
+            and opening_duels >= 3
+        ):
+            recommendations.append(
+                _recommendation(
+                    f"map-weak-openings-{map_name}",
+                    "high",
+                    "map_pool",
+                    f"Review or punish {map_name} in veto",
+                    f"{map_name} has {winrate}% winrate and {opening_success}% opening success across {opening_duels} opening duels.",
+                    "Avoid picking this map until first-contact routes are fixed, or punish it in veto against stronger opponents.",
+                    {
+                        "name": "map_winrate_opening_success",
+                        "value": {"winrate": winrate, "opening_success": opening_success},
+                        "unit": "percent",
+                        "sample": opening_duels,
+                        "threshold": {"winrate": 40, "opening_success": 45},
+                    },
+                    {"type": "map", "map": map_name},
+                )
+            )
+
+    if demos_count == 0:
+        recommendations.append(
+            _recommendation(
+                "team-no-demo-data",
+                "low",
+                "data_quality",
+                "Upload demos to unlock coaching signals",
+                "No parsed demos are available for this team yet.",
+                "Upload a recent scrim or match demo, then re-open the dashboard.",
+                {"name": "demos_analyzed", "value": 0, "unit": "count", "sample": 0},
+                {"type": "team", "team_id": team.get("team_id"), "team_name": team.get("name")},
+            )
+        )
+
+    recommendations.sort(
+        key=lambda item: (
+            _severity_rank(item.get("severity") or ""),
+            item.get("metric", {}).get("sample") or 0,
+            item.get("category") or "",
+        ),
+        reverse=True,
+    )
+    return recommendations[:limit]
+
+
+def build_team_recommendations(
+    team: dict[str, Any],
+    demos: list[dict[str, Any]],
+    trade_window_ticks: int = 320,
+    limit: int = 10,
+) -> dict[str, Any]:
+    maps_summary = build_team_map_demo_summary(team, demos)
+    tactics_summary = build_team_tactics_demo_summary(team, demos, trade_window_ticks=trade_window_ticks)
+    objective_summary = build_team_objective_demo_summary(team, demos)
+    recommendations = _build_team_recommendations_from_summaries(
+        team,
+        len(demos),
+        maps_summary,
+        tactics_summary,
+        objective_summary,
+        limit=limit,
+    )
+    return {
+        "team_id": team.get("team_id"),
+        "team_name": team.get("name"),
+        "demos_analyzed": len(demos),
+        "trade_window_ticks": trade_window_ticks,
+        "recommendations": recommendations,
+    }
+
+
+def build_team_dashboard(
+    team: dict[str, Any],
+    demos: list[dict[str, Any]],
+    trade_window_ticks: int = 320,
+    problem_rounds_limit: int = 12,
+) -> dict[str, Any]:
+    demo_summary = build_team_demo_summary(team, demos)
+    players_summary = build_team_player_demo_summary(team, demos)
+    maps_summary = build_team_map_demo_summary(team, demos)
+    tactics_summary = build_team_tactics_demo_summary(team, demos, trade_window_ticks=trade_window_ticks)
+    objective_summary = build_team_objective_demo_summary(team, demos)
+    rounds_summary = build_team_rounds_demo_summary(
+        team,
+        demos,
+        limit=200,
+        trade_window_ticks=trade_window_ticks,
+    )
+    top_recommendations = _build_team_recommendations_from_summaries(
+        team,
+        len(demos),
+        maps_summary,
+        tactics_summary,
+        objective_summary,
+        limit=10,
+    )
+
+    return {
+        "team_id": team.get("team_id"),
+        "team_name": team.get("name"),
+        "generated_at": utc_now(),
+        "parameters": {
+            "trade_window_ticks": trade_window_ticks,
+            "problem_rounds_limit": problem_rounds_limit,
+        },
+        "demo_summary": demo_summary,
+        "players_summary": players_summary,
+        "maps_summary": maps_summary,
+        "tactics_summary": tactics_summary,
+        "objective_summary": objective_summary,
+        "rounds_summary": {
+            "rounds_matched": rounds_summary.get("rounds_matched"),
+            "tag_counts": rounds_summary.get("tag_counts") or {},
+        },
+        "recent_problem_rounds": _recent_problem_rounds(rounds_summary, limit=problem_rounds_limit),
+        "data_quality": _demo_validation_rollup(demos),
+        "top_recommendations": top_recommendations,
+    }
+
+
 async def save_upload(upload: UploadFile) -> tuple[Path, str]:
     DEMO_DATA_DIR.mkdir(parents=True, exist_ok=True)
     safe_name = Path(upload.filename or "uploaded-demo").name
@@ -2809,6 +3383,75 @@ async def ingest_uploaded_demo(
 ) -> dict[str, Any]:
     file_path, file_hash = await save_upload(upload)
     file_name = Path(upload.filename or file_path.name).name
+    existing_demo = await demo_store.get_demo_by_sha256(file_hash)
+    if existing_demo is not None:
+        try:
+            if file_path.exists() and file_path.is_file() and str(file_path) != existing_demo.get("file_path"):
+                file_path.unlink()
+        except OSError:
+            pass
+        if team_id and existing_demo.get("status") == "parsed" and existing_demo.get("extracted"):
+            attached_demo = await attach_existing_demo_to_team(existing_demo, team_id)
+            return {
+                **attached_demo,
+                "duplicate": True,
+                "duplicate_of_demo_id": existing_demo.get("demo_id"),
+                "attached_to_team": True,
+            }
+        return {
+            **existing_demo,
+            "duplicate": True,
+            "duplicate_of_demo_id": existing_demo.get("demo_id"),
+        }
+
+    return await parse_and_store_demo_file(
+        file_path=file_path,
+        file_name=file_name,
+        file_hash=file_hash,
+        parser_command=parser_command,
+        team_id=team_id,
+    )
+
+
+async def attach_existing_demo_to_team(existing_demo: dict[str, Any], team_id: str) -> dict[str, Any]:
+    team = await demo_store.get_team(team_id)
+    if team is None:
+        raise HTTPException(status_code=404, detail="Demo team not found.")
+
+    extracted_data = DemoExtractedData.model_validate(existing_demo["extracted"])
+    extracted_data, team_scope = build_team_scoped_extracted_data(extracted_data, team)
+    if not extracted_data.players:
+        raise HTTPException(status_code=422, detail="No requested team players were found in this demo.")
+
+    await demo_store.update_team_player_steam_ids(
+        team_id,
+        [player.model_dump() for player in extracted_data.players],
+        extracted_data.demo_id or existing_demo["demo_id"],
+    )
+
+    extracted = extracted_data.model_dump()
+    analysis = build_demo_analysis(extracted_data)
+    analysis["team_scope"] = team_scope
+    return await demo_store.upsert_demo(
+        demo_id=existing_demo["demo_id"],
+        file_name=existing_demo.get("file_name") or existing_demo["demo_id"],
+        status="parsed",
+        file_path=Path(existing_demo["file_path"]) if existing_demo.get("file_path") else None,
+        file_sha256=existing_demo.get("file_sha256"),
+        extracted=extracted,
+        analysis=analysis,
+        parser_error=None,
+        team_id=team_id,
+    )
+
+
+async def parse_and_store_demo_file(
+    file_path: Path,
+    file_name: str,
+    file_hash: str,
+    parser_command: Optional[str] = None,
+    team_id: Optional[str] = None,
+) -> dict[str, Any]:
     demo_id = file_hash[:24]
     suffix = file_path.suffix.lower()
 
